@@ -311,6 +311,9 @@ class DockerRunResult:
     gateway_ip_address: str | None = None
     gateway_commands: list[list[str]] | None = None
     gateway_cleanup_commands: list[list[str]] | None = None
+    mcp_sidecar_container_name: str | None = None
+    mcp_sidecar_commands: list[list[str]] | None = None
+    mcp_sidecar_cleanup_commands: list[list[str]] | None = None
 
     def remove_container(self) -> None:
         """Remove disposable Docker resources for this run."""
@@ -325,7 +328,12 @@ class DockerRunResult:
         if self.gateway_cleanup_commands is None:
             return
 
-        for command in self.gateway_cleanup_commands:
+        cleanup_commands = []
+        if self.mcp_sidecar_cleanup_commands is not None:
+            cleanup_commands.extend(self.mcp_sidecar_cleanup_commands)
+        cleanup_commands.extend(self.gateway_cleanup_commands)
+
+        for command in cleanup_commands:
             subprocess.run(
                 command,
                 check=False,

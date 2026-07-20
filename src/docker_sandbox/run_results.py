@@ -38,6 +38,9 @@ def _create_metadata_data(result: DockerRunResult) -> dict[str, object]:
         "gateway_commands": result.gateway_commands,
         "gateway_ip_address": result.gateway_ip_address,
         "gateway_cleanup_commands": result.gateway_cleanup_commands,
+        "mcp_sidecar_container_name": result.mcp_sidecar_container_name,
+        "mcp_sidecar_commands": result.mcp_sidecar_commands,
+        "mcp_sidecar_cleanup_commands": result.mcp_sidecar_cleanup_commands,
     }
 
 

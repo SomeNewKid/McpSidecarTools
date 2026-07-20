@@ -24,6 +24,7 @@ from .profiles import MINIMAL_PROFILE_NAME, get_docker_profile
 _IMAGE_REPOSITORY = "sandbox-agent/sandbox-agent"
 _SUPPORTED_SCHEMA_VERSION = 1
 _NETWORK_CAPABILITY = "network"
+_MCP_CLIENT_CAPABILITY = "mcp_client"
 _OPENAI_CAPABILITY = "openai"
 _OPENAI_AGENTS_CAPABILITY = "openai_agents"
 _ANTHROPIC_CLAUDE_CAPABILITY = "anthropic_claude"
@@ -46,6 +47,7 @@ _SUPPORTED_KEYS = {
 }
 _SUPPORTED_CAPABILITIES = {
     _NETWORK_CAPABILITY,
+    _MCP_CLIENT_CAPABILITY,
     _OPENAI_CAPABILITY,
     _OPENAI_AGENTS_CAPABILITY,
     _ANTHROPIC_CLAUDE_CAPABILITY,
@@ -61,6 +63,7 @@ _SUPPORTED_CAPABILITIES = {
     _SHELL_ACCESS_CAPABILITY,
 }
 _HASH_LENGTH = 16
+_MCP_PACKAGE = "mcp==1.28.1"
 _OPENAI_PACKAGE = "openai==2.45.0"
 _OPENAI_AGENTS_PACKAGE = "openai-agents==0.18.2"
 _CLAUDE_AGENT_SDK_PACKAGE = "claude-agent-sdk==0.2.120"
@@ -546,6 +549,8 @@ def _validate_network_settings(
         raise ValueError(
             "allowed_domains and allowed_ip_addresses require the network capability."
         )
+    if _MCP_CLIENT_CAPABILITY in capabilities and not has_network:
+        raise ValueError("The mcp_client capability requires the network capability.")
 
     for domain in allowed_domains:
         _validate_domain_allowlist_entry(domain)
@@ -605,6 +610,8 @@ def _build_python_package_install_command(
         packages.append(_OPENAI_PACKAGE)
     if spec.has_capability(_OPENAI_AGENTS_CAPABILITY):
         packages.append(_OPENAI_AGENTS_PACKAGE)
+    if spec.has_capability(_MCP_CLIENT_CAPABILITY):
+        packages.append(_MCP_PACKAGE)
     if spec.has_capability(_ANTHROPIC_CLAUDE_CAPABILITY):
         packages.append(_CLAUDE_AGENT_SDK_PACKAGE)
     if spec.has_capability(_ANTHROPIC_PYTHON_CAPABILITY):

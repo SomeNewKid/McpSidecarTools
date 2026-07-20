@@ -1,4 +1,4 @@
-"""AI agent that generates a basic HTML page."""
+"""AI agent that answers a Microsoft Learn code sample question."""
 
 from __future__ import annotations
 
@@ -12,37 +12,44 @@ _OUTPUT_DIRECTORY = Path("/sandbox-output")
 _SITE_DIRECTORY = _OUTPUT_DIRECTORY / "site"
 _DEFAULT_MODEL = "gpt-5-mini"
 _AGENT_PROMPT = """
-Create a single basic-style HTML document named index.html that explains the
-basics of HTML to a new developer at a middle-school student level.
-
-The page should be friendly, clear, and self-contained. Include simple sections
-that explain what HTML is, elements, tags, attributes, headings, paragraphs,
-links, images, lists, and how a browser reads HTML. Use embedded CSS in a
-<style> block so the page is readable and pleasant, but keep the design simple.
+Use Microsoft Learn code sample search to get a C# code sample showing how
+an instance of HttpClient should be obtained when using .NET Core 8.
 """
 
 
 def create_openai_agent(model: str = _DEFAULT_MODEL) -> Agent:
-    """Create the Sandbox Agent HTML lesson generator."""
+    """Create the Sandbox Agent Microsoft Learn code sample generator."""
     from agents import Agent
 
-    from .openai_tools import save_html_document_tool
+    from .openai_tools import (
+        get_answer_format_tool,
+        microsoft_code_sample_search_tool,
+        save_answer_tool,
+    )
 
     return Agent(
-        name="HTML Lesson Page Builder",
+        name="MicrosoftLearnAgent",
         model=model,
         instructions=(
-            "You are a careful web page builder. Use the provided tools to save "
-            "exactly one HTML file. Do not finish until the tool call has succeeded."
+            "You answer questions by searching Microsoft Learn code samples "
+            "only. Use get_answer_format first and follow the returned format "
+            "exactly. Then use microsoft_code_sample_search with language set "
+            "to csharp. Answer with the most relevant C#/.NET 8 guidance and "
+            "code sample you can derive from the returned Microsoft Learn "
+            "content. Save the exact answer text to answer.txt with the "
+            "save_answer tool. Do not finish until the save tool call has "
+            "succeeded. Your final output must be the same answer text."
         ),
         tools=[
-            save_html_document_tool,
+            get_answer_format_tool,
+            microsoft_code_sample_search_tool,
+            save_answer_tool,
         ],
     )
 
 
-def run_html_lesson_agent(model: str = _DEFAULT_MODEL) -> str:
-    """Run the HTML lesson agent and return its final output."""
+def run_microsoft_learn_agent(model: str = _DEFAULT_MODEL) -> str:
+    """Run the Microsoft Learn agent and return its final output."""
     from agents import Runner
 
     _SITE_DIRECTORY.mkdir(parents=True, exist_ok=True)
@@ -53,3 +60,13 @@ def run_html_lesson_agent(model: str = _DEFAULT_MODEL) -> str:
     )
 
     return str(result.final_output)
+
+
+def run_html_element_agent(model: str = _DEFAULT_MODEL) -> str:
+    """Run the Microsoft Learn agent and return its final output."""
+    return run_microsoft_learn_agent(model)
+
+
+def run_html_lesson_agent(model: str = _DEFAULT_MODEL) -> str:
+    """Run the Microsoft Learn agent and return its final output."""
+    return run_microsoft_learn_agent(model)

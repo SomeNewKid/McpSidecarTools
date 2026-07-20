@@ -9,9 +9,12 @@ import os
 import shlex
 import shutil
 import subprocess
+import sys
+import threading
 from collections.abc import Mapping, Set
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
+from typing import IO, Any, TextIO
 
 from .container_guard import (
     CONTAINER_MARKER_ENVIRONMENT_VARIABLE,
@@ -25,6 +28,7 @@ from .models import (
     DockerRunResult,
     EnvironmentVariablePolicy,
     NetworkDnsPolicy,
+    NetworkGatewayProfile,
     SandboxRunTarget,
     SeccompProfile,
     SocketMount,
@@ -42,6 +46,12 @@ _SQUID_CONFIGURATION_FILE_NAME = "squid.conf"
 _SECCOMP_PROFILE_FILE_NAME = "seccomp-profile.json"
 _GATEWAY_START_RESULTS_FILE_NAME = "gateway-start-results.json"
 _GATEWAY_LOG_FILE_NAME = "gateway-logs.json"
+_MCP_SIDECAR_START_RESULTS_FILE_NAME = "mcp-sidecar-start-results.json"
+_MCP_SIDECAR_LOG_FILE_NAME = "mcp-sidecar-logs.json"
+_MCP_SIDECAR_STDOUT_FILE_NAME = "mcp-sidecar-stdout.txt"
+_MCP_SIDECAR_STDERR_FILE_NAME = "mcp-sidecar-stderr.txt"
+_MCP_SIDECAR_METADATA_FILE_NAME = "mcp-sidecar-metadata.json"
+_MCP_SIDECAR_TOOL_CALLS_FILE_NAME = "mcp-sidecar-tool-calls.jsonl"
 _DENIED_EXECUTABLE_SOURCE_DIRECTORY = "denied-executables"
 _READONLY_PERSISTENCE_SOURCE_DIRECTORY = "readonly-persistence"
 _DESKTOP_AUTOMATION_ENVIRONMENT_NAMES = (
@@ -67,6 +77,20 @@ _LOCAL_ENVIRONMENT_VALUE = "[local]"
 _SANDBOX_TESTER_ENVIRONMENT_VARIABLES = {
     "OPENAI_API_KEY": _LOCAL_ENVIRONMENT_VALUE,
 }
+_MCP_SIDECAR_IMAGE_NAME = "mcp-sidecar:dev"
+_MCP_SIDECAR_CONTAINER_NAME_PREFIX = "mcp-sidecar"
+_MCP_SIDECAR_ALIAS = "mcp-sidecar"
+_MCP_SIDECAR_PORT = 8000
+_MCP_SIDECAR_URL_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_URL"
+_MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE = "MCP_SIDECAR_AUDIT_LOG_PATH"
+_MCP_SIDECAR_OUTPUT_DIRECTORY = "/mcp-sidecar-output"
+
+
+@dataclass(frozen=True)
+class _InteractiveProcessResult:
+    returncode: int
+    stdout: str
+    stderr: str
 
 
 def run_sandbox_container(
@@ -82,6 +106,10 @@ def run_sandbox_container(
     _write_configuration_artifacts(configuration, run_directory)
     container_name = f"{_CONTAINER_NAME_PREFIX}-{timestamp}"
     gateway_container_name = _build_gateway_container_name(configuration, timestamp)
+    mcp_sidecar_container_name = _build_mcp_sidecar_container_name(
+        configuration,
+        timestamp,
+    )
     network_name = _build_network_name(configuration, timestamp)
     remote_run_directory = _build_remote_run_directory(configuration, run_id)
     allowed_directory = _build_allowed_directory(configuration, remote_run_directory)
@@ -114,6 +142,12 @@ def run_sandbox_container(
         network_name,
         gateway_container_name,
     )
+    mcp_sidecar_commands = _start_mcp_sidecar(
+        configuration,
+        run_directory,
+        network_name,
+        mcp_sidecar_container_name,
+    )
     command = _build_docker_run_command(
         configuration=configuration,
         run_directory=run_directory,
@@ -128,12 +162,8 @@ def run_sandbox_container(
         verbose=verbose,
         serialize_evidence=serialize_evidence,
     )
-    completed = subprocess.run(
-        command,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    completed = _run_interactive_command(command)
+    _write_mcp_sidecar_logs(configuration, run_directory, mcp_sidecar_container_name)
     _write_gateway_logs(configuration, run_directory, gateway_container_name)
     _delete_readonly_denied_directory(configuration, run_directory)
     _delete_readonly_persistence_directory(configuration, run_directory)
@@ -143,6 +173,10 @@ def run_sandbox_container(
         configuration,
         network_name,
         gateway_container_name,
+    )
+    mcp_sidecar_cleanup_commands = _build_mcp_sidecar_cleanup_commands(
+        configuration,
+        mcp_sidecar_container_name,
     )
 
     return DockerRunResult(
@@ -160,6 +194,9 @@ def run_sandbox_container(
         gateway_ip_address=gateway_ip_address,
         gateway_commands=gateway_commands,
         gateway_cleanup_commands=gateway_cleanup_commands,
+        mcp_sidecar_container_name=mcp_sidecar_container_name,
+        mcp_sidecar_commands=mcp_sidecar_commands,
+        mcp_sidecar_cleanup_commands=mcp_sidecar_cleanup_commands,
     )
 
 
@@ -217,6 +254,16 @@ def _build_gateway_container_name(
         return None
 
     return f"{_GATEWAY_CONTAINER_NAME_PREFIX}-{timestamp}"
+
+
+def _build_mcp_sidecar_container_name(
+    configuration: DockerConfiguration,
+    timestamp: str,
+) -> str | None:
+    if not _should_start_mcp_sidecar(configuration):
+        return None
+
+    return f"{_MCP_SIDECAR_CONTAINER_NAME_PREFIX}-{timestamp}"
 
 
 def _build_network_name(
@@ -668,6 +715,196 @@ def _write_gateway_logs(
     log_path.write_text(f"{log_text}\n", encoding="utf-8")
 
 
+def _start_mcp_sidecar(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    network_name: str | None,
+    mcp_sidecar_container_name: str | None,
+) -> list[list[str]] | None:
+    if not _should_start_mcp_sidecar(configuration):
+        return None
+
+    if network_name is None or mcp_sidecar_container_name is None:
+        raise RuntimeError("MCP sidecar requires an internal network.")
+
+    inspect_command = _build_mcp_sidecar_image_inspect_command()
+    build_command = _build_mcp_sidecar_image_build_command(configuration)
+    run_command = _build_mcp_sidecar_run_command(
+        configuration,
+        run_directory,
+        network_name,
+        mcp_sidecar_container_name,
+    )
+    commands = []
+    results = []
+
+    inspect_result = _run_recorded_docker_command(inspect_command)
+    commands.append(inspect_command)
+    results.append(inspect_result)
+
+    if inspect_result["returncode"] != 0:
+        build_result = _run_recorded_docker_command(build_command)
+        commands.append(build_command)
+        results.append(build_result)
+
+    run_result = _run_recorded_docker_command(run_command)
+    commands.append(run_command)
+    results.append(run_result)
+
+    _write_mcp_sidecar_start_results(run_directory, results)
+    return commands
+
+
+def _run_recorded_docker_command(command: list[str]) -> dict[str, object]:
+    completed = subprocess.run(
+        command,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return _build_gateway_command_result(command, completed)
+
+
+def _build_mcp_sidecar_image_inspect_command() -> list[str]:
+    return [
+        _DOCKER_EXECUTABLE,
+        "image",
+        "inspect",
+        _MCP_SIDECAR_IMAGE_NAME,
+    ]
+
+
+def _build_mcp_sidecar_image_build_command(
+    configuration: DockerConfiguration,
+) -> list[str]:
+    dockerfile_path = (
+        configuration.build_context
+        / "src"
+        / "mcp_sidecar"
+        / "dockerfile"
+        / "Dockerfile"
+    )
+    return [
+        _DOCKER_EXECUTABLE,
+        "build",
+        "--file",
+        str(dockerfile_path),
+        "--tag",
+        _MCP_SIDECAR_IMAGE_NAME,
+        str(configuration.build_context),
+    ]
+
+
+def _build_mcp_sidecar_run_command(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    network_name: str,
+    mcp_sidecar_container_name: str,
+) -> list[str]:
+    proxy_url = "http://egress-gateway:3128"
+    source_mount = _build_mcp_sidecar_source_mount(configuration)
+    output_mount = _build_mcp_sidecar_output_mount(run_directory)
+    audit_log_path = (
+        f"{_MCP_SIDECAR_OUTPUT_DIRECTORY}/{_MCP_SIDECAR_TOOL_CALLS_FILE_NAME}"
+    )
+    return [
+        _DOCKER_EXECUTABLE,
+        "run",
+        "--detach",
+        "--name",
+        mcp_sidecar_container_name,
+        "--network",
+        network_name,
+        "--network-alias",
+        _MCP_SIDECAR_ALIAS,
+        "--env",
+        f"HTTP_PROXY={proxy_url}",
+        "--env",
+        f"HTTPS_PROXY={proxy_url}",
+        "--env",
+        f"NO_PROXY=localhost,127.0.0.1,{_MCP_SIDECAR_ALIAS}",
+        "--env",
+        f"{_MCP_SIDECAR_AUDIT_LOG_PATH_ENVIRONMENT_VARIABLE}={audit_log_path}",
+        "--mount",
+        source_mount,
+        "--mount",
+        output_mount,
+        _MCP_SIDECAR_IMAGE_NAME,
+        "python",
+        "-m",
+        "mcp_sidecar",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        str(_MCP_SIDECAR_PORT),
+    ]
+
+
+def _build_mcp_sidecar_source_mount(configuration: DockerConfiguration) -> str:
+    source_directory = configuration.build_context / "src" / "mcp_sidecar"
+    return (
+        f"type=bind,source={source_directory},"
+        "target=/opt/mcp-sidecar/mcp_sidecar,readonly"
+    )
+
+
+def _build_mcp_sidecar_output_mount(run_directory: Path) -> str:
+    return f"type=bind,source={run_directory},target={_MCP_SIDECAR_OUTPUT_DIRECTORY}"
+
+
+def _write_mcp_sidecar_start_results(
+    run_directory: Path,
+    results: list[dict[str, object]],
+) -> None:
+    results_path = run_directory / _MCP_SIDECAR_START_RESULTS_FILE_NAME
+    results_text = json.dumps(results, indent=2)
+    results_path.write_text(f"{results_text}\n", encoding="utf-8")
+
+
+def _write_mcp_sidecar_logs(
+    configuration: DockerConfiguration,
+    run_directory: Path,
+    mcp_sidecar_container_name: str | None,
+) -> None:
+    if not _should_start_mcp_sidecar(configuration):
+        return
+
+    if mcp_sidecar_container_name is None:
+        return
+
+    completed = subprocess.run(
+        [_DOCKER_EXECUTABLE, "logs", mcp_sidecar_container_name],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    (run_directory / _MCP_SIDECAR_STDOUT_FILE_NAME).write_text(
+        completed.stdout,
+        encoding="utf-8",
+    )
+    (run_directory / _MCP_SIDECAR_STDERR_FILE_NAME).write_text(
+        completed.stderr,
+        encoding="utf-8",
+    )
+    metadata = {
+        "container_name": mcp_sidecar_container_name,
+        "image_name": _MCP_SIDECAR_IMAGE_NAME,
+        "log_command": completed.args,
+        "log_returncode": completed.returncode,
+    }
+    metadata_text = json.dumps(metadata, indent=2)
+    metadata_path = run_directory / _MCP_SIDECAR_METADATA_FILE_NAME
+    metadata_path.write_text(f"{metadata_text}\n", encoding="utf-8")
+    log_data = {
+        "returncode": completed.returncode,
+        "stdout": completed.stdout,
+        "stderr": completed.stderr,
+    }
+    log_text = json.dumps(log_data, indent=2)
+    log_path = run_directory / _MCP_SIDECAR_LOG_FILE_NAME
+    log_path.write_text(f"{log_text}\n", encoding="utf-8")
+
+
 def _build_gateway_start_commands(
     gateway_image_name: str,
     gateway_container_name: str,
@@ -739,6 +976,26 @@ def _build_gateway_cleanup_commands(
         [_DOCKER_EXECUTABLE, "rm", "--force", gateway_container_name],
         [_DOCKER_EXECUTABLE, "network", "rm", network_name],
     ]
+
+
+def _build_mcp_sidecar_cleanup_commands(
+    configuration: DockerConfiguration,
+    mcp_sidecar_container_name: str | None,
+) -> list[list[str]] | None:
+    if not _should_start_mcp_sidecar(configuration):
+        return None
+
+    if mcp_sidecar_container_name is None:
+        return None
+
+    return [[_DOCKER_EXECUTABLE, "rm", "--force", mcp_sidecar_container_name]]
+
+
+def _should_start_mcp_sidecar(configuration: DockerConfiguration) -> bool:
+    return (
+        configuration.run_target == SandboxRunTarget.AGENT
+        and configuration.profile.network_gateway is not None
+    )
 
 
 def _delete_readonly_denied_directory(
@@ -949,6 +1206,7 @@ def _build_docker_run_command(
         "run",
         "--name",
         container_name,
+        "--interactive",
         "--init",
     ]
     command.extend(_build_ipc_options(configuration))
@@ -1126,6 +1384,7 @@ def _build_container_environment(
 ) -> dict[str, str]:
     container_environment = dict(environment_variables)
     container_environment["PYTHONPATH"] = _REMOTE_SOURCE_DIRECTORY
+    container_environment["PYTHONUNBUFFERED"] = "1"
     container_environment[CONTAINER_MARKER_ENVIRONMENT_VARIABLE] = (
         CONTAINER_MARKER_VALUE
     )
@@ -1149,7 +1408,7 @@ def _build_container_environment(
     if gateway is not None:
         proxy_host = gateway_ip_address or gateway.proxy_host
         proxy_url = f"http://{proxy_host}:{gateway.proxy_port}"
-        no_proxy_hosts = ("localhost", "127.0.0.1", *gateway.no_proxy_hosts)
+        no_proxy_hosts = _build_agent_no_proxy_hosts(configuration, gateway)
         no_proxy = ",".join(dict.fromkeys(no_proxy_hosts))
         container_environment["HTTP_PROXY"] = proxy_url
         container_environment["HTTPS_PROXY"] = proxy_url
@@ -1157,7 +1416,21 @@ def _build_container_environment(
         container_environment["http_proxy"] = proxy_url
         container_environment["https_proxy"] = proxy_url
         container_environment["no_proxy"] = no_proxy
+    if _should_start_mcp_sidecar(configuration):
+        mcp_sidecar_url = f"http://{_MCP_SIDECAR_ALIAS}:{_MCP_SIDECAR_PORT}/mcp"
+        container_environment[_MCP_SIDECAR_URL_ENVIRONMENT_VARIABLE] = mcp_sidecar_url
     return container_environment
+
+
+def _build_agent_no_proxy_hosts(
+    configuration: DockerConfiguration,
+    gateway: NetworkGatewayProfile,
+) -> tuple[str, ...]:
+    hosts = ["localhost", "127.0.0.1", *gateway.no_proxy_hosts]
+    if _should_start_mcp_sidecar(configuration):
+        hosts.append(_MCP_SIDECAR_ALIAS)
+
+    return tuple(hosts)
 
 
 def _apply_environment_policies(
@@ -1473,3 +1746,59 @@ def _build_environment_options(
         options.extend(["--env", f"{name}={value}"])
 
     return options
+
+
+def _run_interactive_command(command: list[str]) -> _InteractiveProcessResult:
+    process = subprocess.Popen(
+        command,
+        stdin=None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    stdout_thread = _start_stream_thread(process.stdout, sys.stdout, stdout_chunks)
+    stderr_thread = _start_stream_thread(process.stderr, sys.stderr, stderr_chunks)
+    returncode = process.wait()
+    stdout_thread.join()
+    stderr_thread.join()
+
+    return _InteractiveProcessResult(
+        returncode=returncode,
+        stdout="".join(stdout_chunks),
+        stderr="".join(stderr_chunks),
+    )
+
+
+def _start_stream_thread(
+    source: IO[Any] | None,
+    destination: TextIO,
+    chunks: list[str],
+) -> threading.Thread:
+    thread = threading.Thread(
+        target=_stream_text,
+        args=(source, destination, chunks),
+        daemon=True,
+    )
+    thread.start()
+    return thread
+
+
+def _stream_text(
+    source: IO[Any] | None,
+    destination: TextIO,
+    chunks: list[str],
+) -> None:
+    if source is None:
+        return
+
+    while True:
+        chunk = source.read(1)
+        if chunk == "":
+            return
+
+        chunks.append(chunk)
+        destination.write(chunk)
+        destination.flush()
